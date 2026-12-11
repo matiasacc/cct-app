@@ -288,7 +288,7 @@ class Termico:
         W = self.pesos_borde()
         return float(sum(2 * np.pi * W[c].sum() for c in ids))
 
-    def simular(self, etapas, T0, aire, progreso=None, T_corte=None):
+    def simular(self, etapas, T0, aire, progreso=None, T_corte=None, parar=None, T_ini=None):
         """
         etapas: lista de dict {'tipo','dur','caras',...}
           horno:     T, h, eps sobre las caras elegidas
@@ -305,7 +305,7 @@ class Termico:
         from scipy.sparse.linalg import splu
         W = self.pesos_borde()
         ids = [f['id'] for f in self.geo['caras']]
-        T = np.full(self.N, float(T0))
+        T = np.full(self.N, float(T0)) if T_ini is None else np.array(T_ini, float)
         ts, Ts, et_idx = [0.0], [T.copy()], [0]
         t = 0.0
         for ie, e in enumerate(etapas):
@@ -341,6 +341,7 @@ class Termico:
                 else:
                     cond[c] = (aire['h'], aire['T'], aire['eps'])
             t_fin = t + e['dur']
+            t_ini_et = t
             while t < t_fin - 1e-12:
                 dt = min(dt, dt_max, t_fin - t)
                 hw = np.zeros(self.N)
@@ -362,9 +363,63 @@ class Termico:
                         f"Cálculo detenido: T = {T[j]:.0f} °C supera el corte de {T_corte:g} °C "
                         f"en z = {self.geo['z'][j]*1000:.1f} mm, r = {self.geo['r'][j]*1000:.1f} mm, "
                         f"t = {t:.2f} s (etapa {ie + 1}). Bajá la potencia o el tiempo.")
+                if parar is not None and parar(t - t_ini_et, T):
+                    break
             if progreso:
                 progreso(f"Térmico: etapa {ie + 1}/{len(etapas)} lista")
         return np.array(ts), np.array(Ts), np.array(et_idx)
+
+
+def estimar_calentamiento(term, etapas, T0, aire, pts_mm, Ae1, Ae3, T_corte=None):
+    """
+    Simula las etapas hasta la primera de calentamiento (horno/inducción/llama) y la prolonga
+    lo necesario para ver cuándo los puntos pts_mm [(z, r) superficie, (z, r) centro] cruzan
+    Ae1 y Ae3. Devuelve dict con tiempos (desde el inicio de esa etapa) y T al fin de la etapa
+    cargada; None si no hay etapa de calentamiento.
+    """
+    kc = next((k for k, e in enumerate(etapas) if e['tipo'] in ('horno', 'induccion', 'llama')), None)
+    if kc is None:
+        return None
+    previas, e = etapas[:kc], dict(etapas[kc])
+    T_ini = None
+    if previas:
+        _, TTp, _ = term.simular(previas, T0, aire, T_corte=T_corte)
+        T_ini = TTp[-1]
+    dur = e['dur']
+    tope = 4 * 3600.0 if e['tipo'] == 'horno' else max(10 * dur, 120.0)
+    e['dur'] = max(dur, tope)
+    pw = sonda_pesos(term.geo, pts_mm)
+    val = lambda T, w: float(T[w[0]] @ w[1]) if w is not None else float('nan')
+
+    estado = {'corte_t': None}
+    superficial = e['tipo'] in ('induccion', 'llama')
+
+    def parar(tt, T):
+        if T_corte is not None and T.max() > T_corte:
+            estado['corte_t'] = tt
+            return True
+        if tt < dur:
+            return False
+        pts_ok = pw[:1] if superficial else pw      # temple superficial: basta la superficie
+        return all(val(T, w) >= Ae3 for w in pts_ok if w is not None)
+    t, TT, _ = term.simular([e], T0, aire, parar=parar, T_ini=T_ini)
+    out = {'etapa': kc, 'tipo': e['tipo'], 'dur': dur, 'corte': None, 'tope': tope, 'puntos': [],
+           'corte_t': estado['corte_t']}
+    for w in pw:
+        if w is None:
+            out['puntos'].append(None)
+            continue
+        Tp = TT[:, w[0]] @ w[1]
+        cruces = {}
+        for nom, Tc in (('Ae1', Ae1), ('Ae3', Ae3)):
+            i = np.argmax(Tp >= Tc)
+            cruces[nom] = (float(np.interp(Tc, [Tp[i - 1], Tp[i]], [t[i - 1], t[i]]))
+                           if Tp[i] >= Tc and i > 0 else (0.0 if Tp[0] >= Tc else None))
+        cruces['T_fin'] = float(np.interp(dur, t, Tp))
+        cruces['T_max'] = float(Tp.max())
+        out['puntos'].append(cruces)
+    out['t_sim'] = float(t[-1])
+    return out
 
 
 # =====================================================================

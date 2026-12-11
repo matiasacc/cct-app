@@ -103,8 +103,11 @@ def plot_geometria(ax, geo, malla=False):
 def plot_mapa(ax, fig, geo, valores, titulo, unidad, vmin=None, vmax=None, cmap='viridis'):
     tr = _tri_espejo(geo)
     v = np.concatenate([valores, valores])
-    niveles = np.linspace(vmin if vmin is not None else v.min(),
-                          vmax if vmax is not None else max(v.max(), v.min() + 1e-9), 21)
+    lo = vmin if vmin is not None else float(v.min())
+    hi = vmax if vmax is not None else float(v.max())
+    if hi - lo < 1.0:                      # campo casi uniforme: rango mínimo de 1 unidad
+        lo, hi = lo - 0.5, hi + 0.5
+    niveles = np.linspace(lo, hi, 21)
     cs = ax.tricontourf(tr, v, levels=niveles, cmap=cmap)
     z, r = geo['z'] * 1000, geo['r'] * 1000
     for f in geo['caras']:
@@ -112,10 +115,12 @@ def plot_mapa(ax, fig, geo, valores, titulo, unidad, vmin=None, vmax=None, cmap=
             ax.plot(z[sg], r[sg], color='k', lw=0.8)
             ax.plot(z[sg], -r[sg], color='k', lw=0.8)
     cb = fig.colorbar(cs, ax=ax, shrink=0.8)
+    cb.formatter.set_useOffset(False)
+    cb.update_ticks()
     cb.set_label(unidad)
     _ejes_seccion(ax, geo)
     ax.set_title(titulo, fontsize=10)
-    return cb
+    return cs, niveles, tr
 
 
 def plot_curvas(ax, res, sondas, comp, log=False, desde_etapa=0):
@@ -324,6 +329,18 @@ METALURGIA
   conserva la microestructura inicial.
 - Sin revenido. Sin dureza (pendiente).
 
+ESTIMACIÓN DE TIEMPOS DE CALENTAMIENTO
+- Simula la primera etapa de calentamiento (prolongada si hace falta: hasta 4 h en
+  horno, hasta 10x la duración o 120 s en inducción/llama) y reporta cuándo la superficie
+  y el centro (mitad del cilindro calentado) cruzan Ae1 y Ae3 (+ΔAc).
+- Mismos supuestos que el cálculo completo; sin cinética de austenización. El tiempo de
+  permanencia sobre Ae3 no está modelado: queda a criterio.
+
+VISOR DE TEMPERATURA
+- Escala de color fija para todo el proceso (mín. y máx. de toda la simulación).
+- La reproducción avanza por pasos de cálculo, no por tiempo real: las etapas rápidas
+  (temple, inducción) tienen más pasos y se ven más lentas que el horno.
+
 PROFUNDIDAD DE CAPA
 - Se informa la profundidad donde la martensita cae por debajo del umbral elegido.
   La profundidad efectiva de capa normalizada se define por dureza (no por fracción).
@@ -521,6 +538,18 @@ def main():
     cb_pre.bind('<<ComboboxSelected>>', aplicar_preset)
     ttk.Label(tp, text="Valores de plantilla: SUPUESTOS de ejemplo.\nCargar los del proceso real.",
               foreground='gray', justify='left').grid(row=4, column=0, columnspan=4, sticky='w', pady=4)
+    btn_est = ttk.Button(tp, text="Estimar tiempos de calentamiento")
+    btn_est.grid(row=5, column=0, columnspan=4, sticky='we', pady=(6, 2))
+    fr_est = ttk.Frame(tp)
+    fr_est.grid(row=6, column=0, columnspan=4, sticky='we')
+    txt_est = tk.Text(fr_est, height=20, width=46, font=("Courier New", 9), wrap='word')
+    sb_est = ttk.Scrollbar(fr_est, command=txt_est.yview)
+    txt_est.configure(yscrollcommand=sb_est.set)
+    sb_est.pack(side='right', fill='y')
+    txt_est.pack(side='left', fill='both', expand=True)
+    txt_est.insert('1.0', "Generá la geometría y tocá 'Estimar' para ver cuánto tarda en llegar\n"
+                          "a Ae1/Ae3 la superficie y el centro con la primera etapa de calentamiento.")
+    txt_est.configure(state='disabled')
     refrescar_tv()
 
     # --- Abajo: acciones ---
@@ -568,7 +597,19 @@ def main():
         sc = ttk.Scale(b, from_=0, to=1, orient='horizontal', length=420)
         sc.pack(side='left', padx=6)
         lab = ttk.Label(b, text="t = –"); lab.pack(side='left')
+        bplay = ttk.Button(b, text="▶", width=3); bplay.pack(side='left', padx=(10, 2))
+        ttk.Label(b, text="Velocidad").pack(side='left')
+        cbv = ttk.Combobox(b, values=['Lenta', 'Normal', 'Rápida'], state='readonly', width=7)
+        cbv.set('Normal'); cbv.pack(side='left', padx=4)
         st['temp_ctl'] = (cbm, sc, lab)
+        st['play'] = {'btn': bplay, 'vel': cbv, 'on': False}
+
+        def reanclar(*_):
+            import time
+            pl = st['play']
+            if pl['on']:
+                pl['t0'], pl['f0'] = time.time(), float(sc.get())
+        cbv.bind('<<ComboboxSelected>>', reanclar)
         cbm.bind('<<ComboboxSelected>>', lambda *_: dibujar_temp())
         sc.configure(command=lambda *_: dibujar_temp())
     nueva_pestaña("Temperatura", ctl_temp)
@@ -624,6 +665,8 @@ def main():
         p['ax'] = p['fig'].add_subplot(111)
         p['guia'] = None
         p['anot'] = None
+        p['cs'] = None
+        p['modo'] = None
         return p
 
     def dibujar_geo():
@@ -635,19 +678,38 @@ def main():
         if 'res' not in st:
             return
         cbm, sc, lab = st['temp_ctl']
-        p = limpiar("Temperatura")
+        p = pest["Temperatura"]
         t = st['res']['t']
+        if 'Tlim' not in st['res']:
+            st['res']['Tlim'] = (float(st['res']['T'].min()), float(st['res']['T'].max()))
+        lo, hi = st['res']['Tlim']       # escala fija para todo el proceso
         if cbm.get() == 'T máxima alcanzada':
-            v = st['fr']['Tmax']; titulo = 'T máxima alcanzada'
+            p = limpiar("Temperatura")
+            v = st['fr']['Tmax']
             lab.config(text="")
-        else:
-            i = int(round(float(sc.get()) * (len(t) - 1)))
-            v = st['res']['T'][i]
-            et = st['res']['etapas'][st['res']['etapa'][i]]
-            titulo = f"T en t = {t[i]:.2f} s ({TIPOS[et['tipo']]})"
-            lab.config(text=f"t = {t[i]:.2f} s")
+            p['valores'] = v
+            plot_mapa(p['ax'], p['fig'], st['geo'], v, 'T máxima alcanzada', '°C', cmap='inferno')
+            p['cs'] = None
+            p['fig'].tight_layout(); p['canvas'].draw_idle()
+            return
+        i = int(round(float(sc.get()) * (len(t) - 1)))
+        v = st['res']['T'][i]
+        et = st['res']['etapas'][st['res']['etapa'][i]]
+        titulo = f"T en t = {t[i]:.2f} s ({TIPOS[et['tipo']]})"
+        lab.config(text=f"t = {t[i]:.2f} s")
         p['valores'] = v
-        plot_mapa(p['ax'], p['fig'], st['geo'], v, titulo, '°C', cmap='inferno')
+        if p.get('cs') is not None and p.get('modo') == 'inst':
+            # camino rápido (reproducción): solo se redibuja el contorno
+            p['cs'].remove()
+            p['cs'] = p['ax'].tricontourf(p['tr'], np.concatenate([v, v]), levels=p['niveles'], cmap='inferno')
+            p['ax'].set_title(titulo, fontsize=10)
+            p['canvas'].draw_idle()
+            return
+        p = limpiar("Temperatura")
+        p['valores'] = v
+        p['cs'], p['niveles'], p['tr'] = plot_mapa(p['ax'], p['fig'], st['geo'], v, titulo, '°C', lo, hi,
+                                                   cmap='inferno')
+        p['modo'] = 'inst'
         p['fig'].tight_layout(); p['canvas'].draw_idle()
 
     def dibujar_fases():
@@ -709,6 +771,115 @@ def main():
         txt.insert('1.0', texto_tabla(st['geo'], st['etapas'], st['res'], st['fr'], st['comp'], st['G'],
                                       st['fr0'], st['perf'], st['z_perf'], float(st['e_umbral'].get()),
                                       st.get('sondas', []), st.get('term')))
+
+    # ---------------- reproducción del visor de temperatura ----------------
+    def tick_play():
+        import time
+        pl = st['play']
+        if not pl['on'] or 'res' not in st:
+            return
+        cbm, sc, lab = st['temp_ctl']
+        dur = {'Lenta': 40.0, 'Normal': 15.0, 'Rápida': 6.0}[pl['vel'].get()]   # s de reproducción
+        frac = pl['f0'] + (time.time() - pl['t0']) / dur
+        if frac >= 1.0:
+            sc.set(1.0)
+            pl['on'] = False
+            pl['btn'].configure(text="▶")
+            return
+        sc.set(frac)
+        root.update_idletasks()
+        root.after(30, tick_play)
+
+    def alternar_play():
+        if 'res' not in st:
+            return
+        pl = st['play']
+        cbm, sc, lab = st['temp_ctl']
+        if not pl['on']:
+            if cbm.get() != 'T en el instante':
+                cbm.set('T en el instante')
+            if float(sc.get()) >= 0.999:
+                sc.set(0.0)
+            import time
+            pl['on'] = True
+            pl['t0'], pl['f0'] = time.time(), float(sc.get())
+            pl['btn'].configure(text="⏸")
+            tick_play()
+        else:
+            pl['on'] = False
+            pl['btn'].configure(text="▶")
+    st['play']['btn'].configure(command=alternar_play)
+
+    # ---------------- estimación del calentamiento ----------------
+    def escribir_est(texto):
+        txt_est.configure(state='normal')
+        txt_est.delete('1.0', 'end')
+        txt_est.insert('1.0', texto)
+        txt_est.configure(state='disabled')
+
+    def estimar():
+        if 'geo' not in st:
+            messagebox.showinfo("Falta geometría", "Primero generá la geometría y la malla.")
+            return
+        try:
+            comp, v = leer_material()
+        except ValueError:
+            messagebox.showerror("Error", "Revisá los datos del material.")
+            return
+        compc = A.completar_comp(comp)
+        Ae1, Ae3 = s.Ae1_Calc(compc) + v['dAc'], s.Ae3_Calc(compc) + v['dAc']
+        geo, ets = st['geo'], [dict(e) for e in etapas]
+        pts, _ = sondas_por_defecto(geo, ets)
+        pts = [pts[0], pts[2]]               # superficie y centro
+        escribir_est("Calculando...")
+
+        def trabajo(msg):
+            th = P.Termico(geo, v['k'], v['rho'], v['cp'])
+            return P.estimar_calentamiento(th, ets, v['T0'], {'h': v['ha'], 'T': v['Ta'], 'eps': v['epsa']},
+                                           pts, Ae1, Ae3, v['Tcorte'])
+
+        def listo(r):
+            if r is None:
+                escribir_est("No hay etapa de calentamiento (horno, inducción o llama).")
+                return
+            e = ets[r['etapa']]
+            L = [f"Etapa {r['etapa'] + 1}: {TIPOS[e['tipo']]} ({desc_etapa(e)[3] or '-'}), "
+                 f"cargada {r['dur']:g} s"]
+            if r['corte']:
+                L += ["", r['corte']]
+                escribir_est("\n".join(L))
+                return
+            fmt = lambda x: "no llega" if x is None else f"{x:.1f} s"
+            L.append(f"Ae1 = {Ae1:.0f} °C   Ae3 = {Ae3:.0f} °C" + (f"  (ΔAc {v['dAc']:+g})" if v['dAc'] else ""))
+            for (z, rr), nom, c in zip(pts, ['Superficie', 'Centro'], r['puntos']):
+                L.append("")
+                if c is None:
+                    L.append(f"{nom}: fuera de la pieza")
+                    continue
+                L.append(f"{nom} (z={z:g}, r={rr:g} mm)")
+                L.append(f"  llega a Ae1: {fmt(c['Ae1'])}   a Ae3: {fmt(c['Ae3'])}")
+                L.append(f"  T al terminar la etapa: {c['T_fin']:.0f} °C")
+            sup, cen = r['puntos']
+            L.append("")
+            superficial = e['tipo'] in ('induccion', 'llama')
+            ref, nref = (sup, 'La superficie') if superficial else (cen, 'El centro')
+            if ref and ref['Ae3'] is not None:
+                ok = "alcanza" if ref['Ae3'] <= r['dur'] else "NO alcanza"
+                L.append(f"{nref} supera Ae3 a los {ref['Ae3']:.1f} s:")
+                L.append(f"la duración cargada ({r['dur']:g} s) {ok}.")
+            elif ref:
+                L.append(f"{nref} no llega a Ae3 (T máx {ref['T_max']:.0f} °C).")
+            if superficial and cen and cen['Ae3'] is not None and cen['Ae3'] <= r['dur']:
+                L.append("Ojo: el centro también austeniza (temple pasante).")
+            if not superficial:
+                L.append("Permanencia adicional: a criterio (no modelado).")
+            if r.get('corte_t') is not None:
+                L.append(f"Se alcanzó T corte a los {r['corte_t']:.1f} s; la estimación se cortó ahí.")
+            L.append("")
+            L.append("Aprox.: Ae1/Ae3 de equilibrio (+ΔAc), sin cinética de austenización.")
+            escribir_est("\n".join(L))
+        en_hilo(trabajo, listo)
+    btn_est.configure(command=estimar)
 
     # ---------------- hover ----------------
     def al_mover(ev, nombre):
@@ -894,6 +1065,8 @@ def main():
 
         def listo(r):
             th, res, fr, fr0, comp, G = r
+            st['play']['on'] = False
+            st['play']['btn'].configure(text="▶")
             st.update(term=th, res=res, fr=fr, fr0=fr0, comp=comp, G=G, etapas=res['etapas'])
             # si el usuario no tocó las sondas automáticas, ubicarlas sobre la zona calentada
             if st.get('auto') == (st['e_sondas'].get(), st['e_z'].get()):
