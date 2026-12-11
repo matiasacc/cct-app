@@ -8,7 +8,8 @@ Supuestos (también en la pestaña Fuentes):
   - Pieza de revolución; problema térmico 2D axisimétrico (r, z).
   - k, rho, cp constantes; sin calor latente de transformación.
   - Radiación linealizada con la temperatura del paso anterior.
-  - Inducción: generación volumétrica q''' = (2·Ps/δ)·exp(-2d/δ) bajo las caras elegidas
+  - Inducción: generación volumétrica q''' = (2·Ps/δ)·exp(-2d/δ) bajo las caras elegidas,
+    Ps = potencia total / área de las caras elegidas
     (efecto pelicular, aproximación plana δ << radio), sin acople electromagnético ni cambio
     de δ al pasar Curie.
   - Austenización: fracción austenizada lineal con Tmax entre Ae1 y Ae3 (+ΔAc opcional),
@@ -282,12 +283,18 @@ class Termico:
                        for cid, fb in self.fb.items()}
         return self._w
 
-    def simular(self, etapas, T0, aire, progreso=None):
+    def area_caras(self, ids):
+        """Área real (m²) de las caras: 2π ∫ r ds."""
+        W = self.pesos_borde()
+        return float(sum(2 * np.pi * W[c].sum() for c in ids))
+
+    def simular(self, etapas, T0, aire, progreso=None, T_corte=None):
         """
         etapas: lista de dict {'tipo','dur','caras',...}
           horno:     T, h, eps sobre las caras elegidas
-          induccion: P (W/mm²), delta (mm) bajo las caras elegidas
-          llama:     q (W/mm²) sobre las caras elegidas
+          induccion: Pt (kW que entran a la pieza), delta (mm) bajo las caras elegidas
+          llama:     Pt (kW que entran a la pieza) como flujo sobre las caras elegidas
+          (Pt se reparte entre las caras elegidas en proporción a su área)
           temple:    T, h sobre las caras elegidas
           aire:      todo al aire
         Las caras no elegidas (y todas en inducción/llama, además de su aporte) pierden calor
@@ -311,7 +318,8 @@ class Termico:
             # Generación volumétrica (inducción), constante en la etapa
             Fv = np.zeros(self.N)
             if tipo == 'induccion':
-                Ps, dlt = e['P'] * 1e6, e['delta'] / 1000.0      # W/mm² -> W/m² ; mm -> m
+                Ps = e['Pt'] * 1e3 / self.area_caras(elegidas)   # kW totales -> W/m²
+                dlt = e['delta'] / 1000.0                          # mm -> m
                 qv = np.zeros(self.N)
                 for c in elegidas:
                     m = self.cara_mas_cercana == c
@@ -320,8 +328,9 @@ class Termico:
             # Flujo superficial (llama), constante en la etapa
             Fq = np.zeros(self.N)
             if tipo == 'llama':
+                Ps = e['Pt'] * 1e3 / self.area_caras(elegidas)   # kW totales -> W/m²
                 for c in elegidas:
-                    Fq += e['q'] * 1e6 * W[c]
+                    Fq += Ps * W[c]
             # Para cada cara: (h_conv, T_inf, eps)
             cond = {}
             for c in ids:
@@ -347,6 +356,12 @@ class Termico:
                 t += dt
                 ts.append(t); Ts.append(T.copy()); et_idx.append(ie)
                 dt *= 1.05
+                if T_corte is not None and T.max() > T_corte:
+                    j = int(np.argmax(T))
+                    raise ValueError(
+                        f"Cálculo detenido: T = {T[j]:.0f} °C supera el corte de {T_corte:g} °C "
+                        f"en z = {self.geo['z'][j]*1000:.1f} mm, r = {self.geo['r'][j]*1000:.1f} mm, "
+                        f"t = {t:.2f} s (etapa {ie + 1}). Bajá la potencia o el tiempo.")
             if progreso:
                 progreso(f"Térmico: etapa {ie + 1}/{len(etapas)} lista")
         return np.array(ts), np.array(Ts), np.array(et_idx)

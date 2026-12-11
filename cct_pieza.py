@@ -25,8 +25,8 @@ TIPOS = {'horno': 'Horno', 'induccion': 'Inducción', 'llama': 'Llama', 'aire': 
          'temple': 'Temple'}
 PARAMS = {  # campos de cada tipo de etapa: (clave, etiqueta, valor por defecto)
     'horno': [('T', 'T horno (°C)', 850), ('h', 'h conv. (W/m²K)', 20), ('eps', 'ε', 0.8)],
-    'induccion': [('P', 'Potencia sup. (W/mm²)', 10), ('delta', 'δ (mm)', 1.5)],
-    'llama': [('q', 'Flujo (W/mm²)', 2)],
+    'induccion': [('Pt', 'Potencia a la pieza (kW)', 37.7), ('delta', 'δ (mm)', 1.5)],
+    'llama': [('Pt', 'Potencia a la pieza (kW)', 10)],
     'aire': [],
     'temple': [('T', 'T medio (°C)', 32), ('h', 'h (W/m²K)', 5000)],
 }
@@ -37,8 +37,12 @@ PRESETS = {
         {'tipo': 'aire', 'dur': 10, 'caras': 'todas'},
         {'tipo': 'temple', 'dur': 600, 'caras': 'todas', 'T': 32, 'h': 5000}],
     "Inducción + ducha": [
-        {'tipo': 'induccion', 'dur': 2, 'caras': [2], 'P': 10, 'delta': 1.5},
+        {'tipo': 'induccion', 'dur': 2, 'caras': [2], 'Pt': 37.7, 'delta': 1.5},
         {'tipo': 'aire', 'dur': 0.5, 'caras': 'todas'},
+        {'tipo': 'temple', 'dur': 120, 'caras': 'todas', 'T': 25, 'h': 10000}],
+    "Llama + ducha": [
+        {'tipo': 'llama', 'dur': 10, 'caras': [2], 'Pt': 10},
+        {'tipo': 'aire', 'dur': 1, 'caras': 'todas'},
         {'tipo': 'temple', 'dur': 120, 'caras': 'todas', 'T': 25, 'h': 10000}],
 }
 
@@ -201,7 +205,7 @@ def sondas_por_defecto(geo, etapas=None):
     return [(zm, R), (zm, R / 2), (zm, 0.0)], zm
 
 
-def texto_tabla(geo, etapas, res, fr, comp, G, fr0, perf, z_mm, umbral, sondas):
+def texto_tabla(geo, etapas, res, fr, comp, G, fr0, perf, z_mm, umbral, sondas, term=None):
     compc = A.completar_comp(comp)
     L = []
     L.append(f"Acero: " + ", ".join(f"{k} {v:g}" for k, v in comp.items() if v) + f"   G = {G:g}")
@@ -219,6 +223,11 @@ def texto_tabla(geo, etapas, res, fr, comp, G, fr0, perf, z_mm, umbral, sondas):
     for i, e in enumerate(etapas, 1):
         tp, dur, caras, prm = desc_etapa(e)
         L.append(f"  {i}. {tp:<16} {dur:>8} s  caras: {caras:<10} {prm}")
+        if e['tipo'] in ('induccion', 'llama') and term is not None:
+            ids = [f['id'] for f in geo['caras']] if e['caras'] == 'todas' else e['caras']
+            A_ = term.area_caras(ids)
+            L.append(f"     -> {e['Pt']:g} kW sobre {A_*1e6:.0f} mm² = {e['Pt']*1e3/A_/1e6:.2f} W/mm² "
+                     f"({e['Pt']*1e3*e['dur']/1e3:.1f} kJ en la etapa)")
     L.append("")
     L.append(f"RESULTADOS  (t total = {res['t'][-1]:.1f} s)")
     L.append(f"  T máx. en la pieza: {fr['Tmax'].max():.0f} °C   T mín. de la T máx.: {fr['Tmax'].min():.0f} °C")
@@ -283,10 +292,24 @@ INDUCCIÓN (modelo simplificado)
   efecto de bordes de la bobina, eficiencia. Ps es la potencia que entra a la pieza.
 - Fuente específica pendiente: ASM Handbook Vol. 4C (Induction Heating) o Rudnev,
   Handbook of Induction Heating. Los libros de transferencia de calor no lo cubren.
+- Dato de entrada: potencia total que entra a la pieza (kW), repartida entre las caras
+  elegidas en proporción a su área: Ps = P / Σ áreas. NO es la potencia del generador
+  (falta la eficiencia de la bobina). La tabla muestra el Ps equivalente (W/mm²).
 - Unidades: 1 W/mm² = 100 W/cm² = 1 MW/m².
 
 LLAMA
-- Flujo de calor superficial constante sobre las caras elegidas (sin barrido).
+- Potencia total que entra a la pieza (kW) como flujo uniforme sobre las caras elegidas
+  (repartida por área). Sin barrido.
+- LIMITACIÓN: con flujo constante la temperatura no se autolimita (una llama real
+  entrega q = h_gas·(T_llama - T_sup), que cae al calentarse la pieza). Pendiente:
+  modelo convectivo con T_llama y h_llama con fuente (ASM Vol. 4, flame hardening).
+
+TEMPERATURAS DE AVISO Y CORTE
+- T aviso (por defecto 1100 °C): SUPUESTO sin fuente; alerta de sobrecalentamiento
+  (crecimiento de grano; el modelo no actualiza G). Se informa dónde ocurre.
+- T corte (por defecto 1400 °C): SUPUESTO; detiene el cálculo porque por encima de
+  la fusión incipiente nada del modelo vale. Pendiente: solidus del acero con fuente.
+  Por encima del aviso los resultados metalúrgicos son optimistas.
 
 METALURGIA
 - Microestructura inicial: "normalizado" = mismo modelo de Collins con enfriamiento
@@ -348,7 +371,8 @@ def main():
              ('cp (J/kgK)', 'cp', 720, 'EN 1993-1-2 prom.'), ('T inicial (°C)', 'T0', 25, ''),
              ('Vel. normalizado (°C/s)', 'vnorm', 1.0, 'SUPUESTO'), ('ΔAc (°C)', 'dAc', 0, 'SUPUESTO'),
              ('Aire: h (W/m²K)', 'ha', 10, 'Çengel T1-5: 2-25'), ('Aire: ε', 'epsa', 0.8, 'Lienhard T10.1'),
-             ('Aire: T (°C)', 'Ta', 25, '')]
+             ('Aire: T (°C)', 'Ta', 25, ''),
+             ('T aviso (°C)', 'Tav', 1100, 'SUPUESTO'), ('T corte (°C)', 'Tcorte', 1400, 'SUPUESTO')]
     for i, (etq, cl, v, nota) in enumerate(filas):
         campo(tm, etq, cl, v, i, nota)
 
@@ -590,7 +614,8 @@ def main():
     # ---------------- utilidades ----------------
     def leer_material():
         comp = {el: float(campos[el].get()) for el in ['C', 'Mn', 'Si', 'Ni', 'Cr', 'Mo', 'Co']}
-        v = {k: float(campos[k].get()) for k in ['G', 'k', 'rho', 'cp', 'T0', 'vnorm', 'dAc', 'ha', 'epsa', 'Ta']}
+        v = {k: float(campos[k].get()) for k in ['G', 'k', 'rho', 'cp', 'T0', 'vnorm', 'dAc', 'ha', 'epsa', 'Ta',
+                                                  'Tav', 'Tcorte']}
         return comp, v
 
     def limpiar(nombre):
@@ -683,7 +708,7 @@ def main():
         txt.delete('1.0', 'end')
         txt.insert('1.0', texto_tabla(st['geo'], st['etapas'], st['res'], st['fr'], st['comp'], st['G'],
                                       st['fr0'], st['perf'], st['z_perf'], float(st['e_umbral'].get()),
-                                      st.get('sondas', [])))
+                                      st.get('sondas', []), st.get('term')))
 
     # ---------------- hover ----------------
     def al_mover(ev, nombre):
@@ -859,12 +884,13 @@ def main():
             msg("Armando el modelo térmico...")
             th = P.Termico(geo, v['k'], v['rho'], v['cp'])
             msg("Resolviendo temperaturas...")
-            t, TT, ei = th.simular(ets, v['T0'], {'h': v['ha'], 'T': v['Ta'], 'eps': v['epsa']}, msg)
+            t, TT, ei = th.simular(ets, v['T0'], {'h': v['ha'], 'T': v['Ta'], 'eps': v['epsa']}, msg,
+                                   T_corte=v['Tcorte'])
             msg("Microestructura inicial...")
             fr0 = P.micro_normalizado(comp, v['G'], v['vnorm'])
             msg(f"Metalurgia en {TT.shape[1]} nodos (puede tardar)...")
             fr = P.metalurgia(comp, v['G'], t, TT, fr0, v['dAc'], msg)
-            return th, {'t': t, 'T': TT, 'etapa': ei, 'etapas': ets}, fr, fr0, comp, v['G']
+            return th, {'t': t, 'T': TT, 'etapa': ei, 'etapas': ets, 'Tav': v['Tav']}, fr, fr0, comp, v['G']
 
         def listo(r):
             th, res, fr, fr0, comp, G = r
@@ -877,8 +903,11 @@ def main():
             dibujar_temp(); dibujar_fases(); dibujar_curvas(); dibujar_perfil(); dibujar_tabla()
             der.select(2)
             aviso = ""
-            if fr['Tmax'].max() > 1100:
-                aviso = f"Aviso: T máx = {fr['Tmax'].max():.0f} °C (sobrecalentamiento/quemado posible). "
+            if fr['Tmax'].max() > res['Tav']:
+                jj = int(np.argmax(fr['Tmax']))
+                aviso = (f"Aviso: T máx = {fr['Tmax'].max():.0f} °C > {res['Tav']:g} °C en "
+                         f"z = {st['geo']['z'][jj]*1000:.1f} mm, r = {st['geo']['r'][jj]*1000:.1f} mm "
+                         f"(posible sobrecalentamiento). ")
             fin = res['T'][-1]
             if fin.max() > s.Ms_Calc(A.completar_comp(comp)) and (fr['aus'] > 0).any():
                 aviso += "Aviso: al final quedan puntos por encima de Ms; alargar la última etapa."
