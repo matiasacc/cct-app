@@ -1,4 +1,8 @@
+# Librerías de cct_app y cct_pieza (instalar con: pip install -r requirements.txt)
+# tkinter viene incluido con Python en Windows.
 numpy
-scipy
-pandas
+scipy        # >= 1.14 usa integrate.trapezoid (la app lo corrige sola)
+pandas       # lo usa steel_cct_predictor.py
 matplotlib
+gmsh         # cct_pieza: lectura de STEP y mallado
+scikit-fem   # cct_pieza: elementos finitos (térmico axisimétrico)

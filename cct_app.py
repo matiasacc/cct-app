@@ -368,7 +368,7 @@ def plot_cct(ax, comp, cct, rates, eje=None, nodos_eje=None):
     ax.set_title('CCT (modelo de Collins et al.)', fontsize=10)
 
 
-def plot_ttt(ax, ttt):
+def plot_ttt(ax, ttt, eje=None, nodos_eje=None):
     T = ttt['T']
     for ph, lab in [('f', 'Ferrita'), ('p', 'Perlita'), ('b', 'Bainita')]:
         ax.plot(ttt[ph + '_ini'], T, color=COLORES[ph], lw=1.5, label=f'{lab} inicio (1 %)')
@@ -382,10 +382,25 @@ def plot_ttt(ax, ttt):
     ax.set_xscale('log')
     ax.set_xlim(xmin, xmax)
     ax.set_ylim(0, ttt['Ae3'] + 25)
-    ax.set_xlabel('Tiempo isotérmico (s)')
     ax.set_ylabel('Temperatura (°C)')
     ax.set_title('TTT (ecuaciones de Li; fases independientes, sin partición de C)', fontsize=10)
-    ax.legend(loc='lower left', fontsize=8)
+    leg = ax.legend(loc='lower left', fontsize=8)
+    if eje is not None:
+        # Curvas reales del eje (tiempo desde que cada punto cruza Ae3). Solo referencia visual:
+        # la TTT es isotérmica; para enfriamiento continuo la lectura correcta es la CCT.
+        ax.add_artist(leg)
+        lineas = []
+        for (j, etiqueta), ls in zip(nodos_eje, ['-', '--', ':']):
+            Tn, tn = eje['T'][:, j], eje['t']
+            t_ae3 = np.interp(ttt['Ae3'], Tn[::-1], tn[::-1])
+            m = Tn <= ttt['Ae3']
+            lineas += ax.plot(np.maximum(tn[m] - t_ae3, xmin), Tn[m], color='k', lw=1.6, ls=ls,
+                              label=etiqueta)
+        ax.legend(handles=lineas, loc='center right', fontsize=8,
+                  title='Curvas del eje (ref.)', title_fontsize=8)
+        ax.set_xlabel('Tiempo (s)  —  curvas del eje: desde que cruzan Ae3')
+    else:
+        ax.set_xlabel('Tiempo isotérmico (s)')
 
 
 def plot_perfil(ax, eje, D_mm):
@@ -493,6 +508,12 @@ def texto_hover(tipo, x, y, d, ax=None, px=None):
                 lin.append(f"{lab}: inicio {a:.3g} s" + (f", fin {b:.3g} s" if ph != 'f' else ""))
         if T[i] <= d['Ms'] + 0.5:
             lin.append("Por debajo de Ms: martensita (atérmica)")
+        if d.get('eje') is not None:
+            lin.append(f"t = {x:.3g} s (curvas del eje, desde Ae3):")
+            for j, etiqueta in d['nodos']:
+                Tn, tn = d['eje']['T'][:, j], d['eje']['t']
+                t_ae3 = np.interp(d['Ae3'], Tn[::-1], tn[::-1])
+                lin.append(f"  {etiqueta}: {np.interp(t_ae3 + x, tn, Tn):.0f} °C")
         return "\n".join(lin)
     if tipo == 'cct':
         if d['pts'] and ax is not None and px is not None:
@@ -581,6 +602,8 @@ MODELO TÉRMICO (propio)
 
 TTT
 - Mismas ecuaciones de Li, cada fase como curva C independiente, sin partición de C.
+- Curvas del eje sobre la TTT: solo referencia visual. La TTT vale para transformación
+  isotérmica; para leer qué se forma en enfriamiento continuo, usar la CCT.
 
 OTRAS REFERENCIAS ÚTILES
 - ASTM A400, nota 5: C >= 0,33 % y sección < 38,1 mm -> riesgo de fisura en agua.
@@ -647,7 +670,10 @@ def main():
         campo(f3, lab, cl, v, i, nota)
     var_eje = tk.BooleanVar(value=True)
     ttk.Checkbutton(f3, text="Superponer curvas del eje en la CCT", variable=var_eje)\
-        .grid(row=len(filas), column=0, columnspan=3, sticky='w', pady=3)
+        .grid(row=len(filas), column=0, columnspan=3, sticky='w', pady=(3, 0))
+    var_eje_ttt = tk.BooleanVar(value=False)
+    ttk.Checkbutton(f3, text="Superponer curvas del eje en la TTT", variable=var_eje_ttt)\
+        .grid(row=len(filas) + 1, column=0, columnspan=3, sticky='w', pady=(0, 3))
 
     ttk.Label(izq, text="SUPUESTO: valor por defecto sin fuente;\ncargar el dato real (h depende del medio,\n"
                         "agitación y temperatura; k y cp de T).",
@@ -788,7 +814,7 @@ def main():
             pestañas[nom][1].clear()
         plot_cct(pestañas["CCT"][1], comp, cct, rates,
                  eje if var_eje.get() else None, nodos)
-        plot_ttt(pestañas["TTT"][1], ttt)
+        plot_ttt(pestañas["TTT"][1], ttt, eje if var_eje_ttt.get() else None, nodos)
         plot_perfil(pestañas["Eje: perfil de fases"][1], eje, p['D'])
         plot_Tt(pestañas["Eje: T(t)"][1], eje, comp, nodos)
         for nom in pestañas:
@@ -798,7 +824,7 @@ def main():
         hover["CCT"] = ('cct', {'pts': datos_hover_cct(cct, rates), 'nodos': nodos,
                                 'eje': eje if var_eje.get() else None,
                                 'Ae3': s.Ae3_Calc(completar_comp(comp))})
-        hover["TTT"] = ('ttt', ttt)
+        hover["TTT"] = ('ttt', dict(ttt, eje=eje if var_eje_ttt.get() else None, nodos=nodos))
         hover["Eje: perfil de fases"] = ('perfil', eje)
         hover["Eje: T(t)"] = ('Tt', {'t': eje['t'], 'T': eje['T'], 'nodos': nodos})
         anot.clear()
